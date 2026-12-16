@@ -1027,9 +1027,72 @@ def cboe_positioning(root, spot, args):
         except Exception as ex:
             log("%s: CBOE %s not available (%s)" % (root, sym, ex))
     if len(opts) < 40:
-        return None
+        # CBOE blocks some connections (Cloudflare "you have been blocked"): use the chain the cloud feed fetched
+        return cloud_positioning(root, args)
     log("%s: positioning from CBOE %s, expiries up to %d days" % (root, " + ".join(used), max_days))
-    return {"opts": opts, "src": "+".join(u.split("(")[0] for u in used)}
+    pos = {"opts": opts, "src": "+".join(u.split("(")[0] for u in used)}
+    if getattr(args, "export_pos", None):
+        export_positioning(Path(args.export_pos), root, pos, today)
+    return pos
+
+
+# ---- CBOE chain shared through the cloud feed (GitHub: shanaih-gex-feed, branch "live")
+CLOUD_POS_URL = "https://raw.githubusercontent.com/shaksham1511-max/shanaih-gex-feed/live/pos_%s.json.gz"
+CLOUD_POS_MAX_AGE_MIN = 30
+_POS_KEYS = ("sym", "k", "iv", "call", "oi", "vol", "mult", "bid", "ask", "last", "atm", "fwd")
+
+
+def export_positioning(folder, root, pos, today):
+    """Cloud side: save the CBOE options it just used, so a machine CBOE blocks can use the same chain."""
+    import gzip
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for o in pos["opts"]:
+            r = [o[k] for k in _POS_KEYS]
+            r.append((today + dt.timedelta(days=int(o["dte"]))).isoformat())    # expiry date
+            rows.append(r)
+        doc = {"utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "root": root,
+               "src": pos["src"], "keys": list(_POS_KEYS) + ["exp"], "rows": rows}
+        with gzip.open(folder / ("pos_%s.json.gz" % root), "wt", encoding="utf-8") as f:
+            json.dump(doc, f, separators=(",", ":"))
+    except Exception as ex:
+        log("%s: positioning not exported (%s)" % (root, ex))
+
+
+def cloud_positioning(root, args):
+    """Laptop side: the cloud feed's CBOE chain, if it is fresh. None if it is missing or older than 30 minutes."""
+    import gzip
+    import urllib.request
+    try:
+        req = urllib.request.Request(CLOUD_POS_URL % root, headers={"User-Agent": "shanaih-feed"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            doc = json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+        made = dt.datetime.strptime(doc["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        age = (dt.datetime.now(dt.timezone.utc) - made).total_seconds() / 60.0
+        if age > CLOUD_POS_MAX_AGE_MIN:
+            log("%s: cloud CBOE chain is %.0f min old - not used" % (root, age))
+            return None
+        now = now_et()
+        today = now.date()
+        keys = doc["keys"]
+        opts = []
+        for r in doc["rows"]:
+            o = dict(zip(keys, r))
+            exp = dt.date.fromisoformat(o.pop("exp"))
+            mins = minutes_to_expiry(now, exp)       # time left measured NOW, not when the cloud fetched it
+            if mins <= 0:
+                continue
+            o["T"] = years_from_minutes(mins)
+            o["dte"] = (exp - today).days
+            opts.append(o)
+        if len(opts) < 40:
+            return None
+        log("%s: positioning from the cloud's CBOE chain (%s, %.0f min old) - CBOE blocks this connection" % (root, doc.get("src", ""), age))
+        return {"opts": opts, "src": "cloud " + doc.get("src", "")}
+    except Exception as ex:
+        log("%s: cloud CBOE chain not available (%s)" % (root, ex))
+        return None
 
 
 # ---- dealer side, learned from the tape instead of assumed
@@ -1631,6 +1694,7 @@ def main():
     ap.add_argument("--basis", type=float, default=0.0, help="futures minus index, used only if it cannot be worked out")
     ap.add_argument("--drift", type=float, default=None, help="how many points the futures gap must change before it is updated")
     ap.add_argument("--top", type=int, default=2, help="how many OI walls per side")
+    ap.add_argument("--export-pos", default=None, help="cloud feed: also save the CBOE chain here (pos_<ROOT>.json.gz)")
     ap.add_argument("--pos-days", type=int, default=35, help="walls / flip use every expiry up to this many days out (CBOE)")
     ap.add_argument("--no-cboe", action="store_true", help="old behaviour: walls from the nearest expiry only")
     ap.add_argument("--flip-report", action="store_true", help="print whether the gamma flip has worked so far, then exit")
