@@ -1039,6 +1039,57 @@ CLOUD_POS_MAX_AGE_MIN = 30
 _POS_KEYS = ("sym", "k", "iv", "call", "oi", "vol", "mult", "bid", "ask", "last", "atm", "fwd", "pos")   # pos = dealer side the cloud learned
 
 
+CLOUD_FILE_URL = "https://raw.githubusercontent.com/shaksham1511-max/shanaih-gex-feed/live/%s"
+CLOUD_FILE_MAX_AGE_MIN = 20
+
+
+def _last_key(text):
+    """first field of the last data line (unix seconds in VIX.csv, the date in IVHIST.csv)"""
+    for ln in reversed(text.strip().splitlines()):
+        if ln and ln[0].isdigit():
+            return ln.split(",")[0]
+    return ""
+
+
+def cloud_file(folder, name, fresh_by_stamp):
+    """Laptop side: when this PC cannot reach the data (network down, Yahoo / CBOE blocking it), copy the cloud
+    feed's finished file instead. ES.csv / NQ.csv only if the cloud wrote them in the last 20 minutes;
+    VIX.csv / IVHIST.csv only if the cloud's copy is newer than ours. True when the file was replaced."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(CLOUD_FILE_URL % name + "?t=%d" % int(time.time()),
+                                     headers={"User-Agent": "shanaih-feed", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            text = resp.read().decode("utf-8")
+        target = folder / name
+        if fresh_by_stamp:
+            made = None
+            for ln in text.splitlines()[:6]:
+                if ln.startswith("updated_utc,"):
+                    made = dt.datetime.strptime(ln.split(",", 1)[1].strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+            if made is None:
+                return False
+            age = (dt.datetime.now(dt.timezone.utc) - made).total_seconds() / 60.0
+            if age > CLOUD_FILE_MAX_AGE_MIN:
+                log("%s: cloud copy is %.0f min old - not used" % (name, age))
+                return False
+            tag = "%.0f min old" % age
+        else:
+            mine = target.read_text(encoding="utf-8") if target.exists() else ""
+            if _last_key(text) <= _last_key(mine):
+                return False
+            tag = "newer than ours"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / (name + ".cloud.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(target))
+        log("%s <- cloud feed (%s)" % (name, tag))
+        return True
+    except Exception as ex:
+        log("%s: cloud copy not reachable either (%s)" % (name, ex))
+        return False
+
+
 def export_positioning(folder, root, pos, today):
     """Cloud side: save the CBOE options it just used, so a machine CBOE blocks can use the same chain."""
     import gzip
@@ -1597,15 +1648,17 @@ def write_vix(folder):
         closes = yf.Ticker("^VIX").history(period="5d", interval="1m")["Close"].dropna()
         if len(closes) == 0:
             log("VIX: no data from Yahoo - previous VIX.csv kept")
-            return
+            return False
         lines = ["%d,%.2f" % (int(ts.timestamp()), float(px)) for ts, px in closes.items() if px > 0]
         folder.mkdir(parents=True, exist_ok=True)
         tmp = folder / "VIX.csv.tmp"
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(str(tmp), str(folder / "VIX.csv"))
         log("VIX  %.2f  (%d minutes) -> VIX.csv" % (float(closes.iloc[-1]), len(lines)))
+        return True
     except Exception as ex:
         log("VIX: FAILED (%s) - previous VIX.csv kept" % ex)
+        return False
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1670,7 +1723,7 @@ def write_iv_history(folder):
             r[col * 2 + 1] = c
         if not rows:
             log("IV history: no data - previous IVHIST.csv kept")
-            return
+            return False
         lines = ["date,vxn_open,vxn_close,vix_open,vix_close,v1d_open,v1d_close"]
         for d in sorted(rows):
             if d < dt.date(2018, 1, 1):
@@ -1682,8 +1735,10 @@ def write_iv_history(folder):
         os.replace(str(tmp), str(folder / "IVHIST.csv"))
         last = sorted(rows)[-1]; r = rows[last]
         log("IV history %d days -> IVHIST.csv   %s  VXN %.2f  VIX %.2f  VIX1D %.2f" % (len(lines) - 1, last, r[1], r[3], r[5]))
+        return True
     except Exception as ex:
         log("IV history: FAILED (%s) - previous IVHIST.csv kept" % ex)
+        return False
 
 
 def main():
@@ -1716,9 +1771,13 @@ def main():
     folder = Path(args.out)
     log("writing to %s" % folder)
     while True:
+        laptop = not args.demo and not args.export_pos      # the cloud run publishes these files; the laptop falls back to them
         if not args.demo:
-            write_vix(folder)
-            write_iv_history(folder)
+            # our copy may be fine but old (Yahoo / CBOE quietly blocking this PC): the cloud's newer copy wins
+            if not write_vix(folder) or laptop:
+                if laptop: cloud_file(folder, "VIX.csv", False)
+            if not write_iv_history(folder) or laptop:
+                if laptop: cloud_file(folder, "IVHIST.csv", False)
         for root in args.roots:
             try:
                 data = demo(root, args) if args.demo else None
@@ -1746,7 +1805,10 @@ def main():
             except SystemExit:
                 raise
             except Exception as ex:
-                log("%s: FAILED (%s) - previous file kept" % (root, ex))
+                if laptop and cloud_file(folder, "%s.csv" % root, True):
+                    log("%s: own fetch failed (%s) - using the cloud feed's file" % (root, ex))
+                else:
+                    log("%s: FAILED (%s) - previous file kept" % (root, ex))
         if args.once or args.demo:
             break
         time.sleep(max(30, args.loop))
