@@ -1139,6 +1139,7 @@ def export_positioning(folder, root, pos, today):
             r.append((today + dt.timedelta(days=int(o["dte"]))).isoformat())    # expiry date
             rows.append(r)
         doc = {"utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "root": root,
+               "walls_fixed": pos.get("walls_fixed"),
                "src": pos["src"], "keys": list(_POS_KEYS) + ["exp"], "rows": rows}
         with gzip.open(folder / ("pos_%s.json.gz" % root), "wt", encoding="utf-8") as f:
             json.dump(doc, f, separators=(",", ":"))
@@ -1186,7 +1187,8 @@ def cloud_positioning(root, args, quiet=False):
         _cloud_pos_said[root] = "ok"
         # the cloud sees the tape every 5 minutes, also while this machine is off: use ITS dealer side, so the
         # laptop and the cloud archive give the same walls / flip / GEX (only the flip is re-measured at the live price)
-        return {"opts": opts, "src": "cloud " + doc.get("src", ""), "dealer_from_cloud": "pos" in keys}
+        return {"opts": opts, "src": "cloud " + doc.get("src", ""), "dealer_from_cloud": "pos" in keys,
+                "walls_fixed": doc.get("walls_fixed")}
     except Exception as ex:
         if not quiet or _cloud_pos_said.get(root) != "err":
             log("%s: cloud CBOE chain not available (%s)" % (root, ex))
@@ -1286,6 +1288,21 @@ def log_flip(folder, root, fut, flip_fut, gex_m):
         pass
 
 
+def session_open_price(folder, root, sess, fut):
+    """The session's first archived futures price (the open), else the current price."""
+    try:
+        p = Path(folder) / "archive" / ("%s_flow_%s.jsonl" % (root, sess))
+        with open(p, encoding="utf-8") as fh:
+            first = [json.loads(ln) for ln in fh if ln.strip()]
+        first.sort(key=lambda r: r.get("ts", ""))
+        for r in first:
+            if r.get("fut"):
+                return float(r["fut"])
+    except Exception:
+        pass
+    return float(fut) if fut else 0.0
+
+
 def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None):
     """Walls / gamma strikes / flip / profile from all expiries (index + ETF) with tape-learned dealer side."""
     opts = pos["opts"]
@@ -1311,16 +1328,37 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
         return res, False
 
     levels = []
-    # walls: where the most option gamma sits (side-independent, so the guess about who holds it does not matter)
-    above = sorted(((e["cg"], b) for b, e in buckets.items() if b > sx0 and e["cg"] > 0), reverse=True)[:top]
-    below = sorted(((e["pg"], b) for b, e in buckets.items() if b < sx0 and e["pg"] > 0), reverse=True)[:top]
-    for i, (_, b) in enumerate(above):
-        levels.append((b, "callwall", "Call wall %d (all expiries)" % (i + 1)))
-    for i, (_, b) in enumerate(below):
-        levels.append((b, "putwall", "Put wall %d (all expiries)" % (i + 1)))
-    # the walls with their own option gamma ($M per 1%): calls above price (+), puts below (-) - what the chart draws
-    res["walls"] = [[round(b + basis, 2), round(g / 1e6, 2), 1] for g, b in above] + \
-                   [[round(b + basis, 2), round(g / 1e6, 2), -1] for g, b in below]
+    # WALLS, fixed for the session (picked once, at the session's open, then kept all session):
+    #   2 call walls = the 2 strikes ABOVE the open with the most call gamma (blue)
+    #   2 put walls  = the 2 strikes BELOW the open with the most put gamma (pink)
+    # Being fixed, they are known before price gets there and do not appear / vanish as price crosses them.
+    # The cloud picks them; the laptop takes the cloud's pick, so both always show the same 4.
+    sess = (now_et() + dt.timedelta(hours=6)).date().isoformat()      # trading session: starts 18:00 ET
+    fixed = pos.get("walls_fixed") if from_cloud else None
+    if not fixed or fixed.get("sess") != sess:
+        st = load_state(root, folder) if folder is not None else {}
+        fixed = st.get("walls_fixed")
+        if not fixed or fixed.get("sess") != sess:
+            ref = session_open_price(folder, root, sess, fut) - basis     # the open, in index points
+            ups = sorted(((e["cg"], b) for b, e in buckets.items() if b > ref and e["cg"] > 0), reverse=True)[:2]
+            dns = sorted(((e["pg"], b) for b, e in buckets.items() if b < ref and e["pg"] > 0), reverse=True)[:2]
+            fixed = {"sess": sess, "open": round(ref + basis, 2), "calls": [b for _, b in ups], "puts": [b for _, b in dns]}
+            log("%s: walls for the session %s (open %.2f): calls %s | puts %s" % (root, sess, ref + basis,
+                ", ".join("%.2f" % (b + basis) for b in fixed["calls"]), ", ".join("%.2f" % (b + basis) for b in fixed["puts"])))
+        if folder is not None and st.get("walls_fixed") != fixed:
+            st["walls_fixed"] = fixed
+            save_state(root, folder, st)
+    pos["walls_fixed"] = fixed                      # exported with the chain (cloud) for the laptop
+    walls = []
+    for i, b in enumerate(fixed.get("calls", [])):
+        e = buckets.get(b, {"cg": 0.0})
+        levels.append((b, "callwall", "Call wall %d (session)" % (i + 1)))
+        walls.append([round(b + basis, 2), round(e["cg"] / 1e6, 2), 1])
+    for i, b in enumerate(fixed.get("puts", [])):
+        e = buckets.get(b, {"pg": 0.0})
+        levels.append((b, "putwall", "Put wall %d (session)" % (i + 1)))
+        walls.append([round(b + basis, 2), round(e["pg"] / 1e6, 2), -1])
+    res["walls"] = walls                            # what the chart draws: +call gamma / -put gamma at each wall
     net = [(e["net"], b) for b, e in buckets.items()]
     hi, lo = max(net), min(net)
     if hi[0] > 0:
@@ -1823,7 +1861,20 @@ def main():
         log("WARNING: tzdata missing - run  pip install tzdata  (using a fixed UTC-5 offset meanwhile)")
     folder = Path(args.out)
     log("writing to %s" % folder)
+    me = Path(__file__).resolve()
+    try:
+        my_mtime = me.stat().st_mtime
+    except OSError:
+        my_mtime = None
     while True:
+        # this script was updated on disk: restart into the new version (no need to close and reopen the window)
+        try:
+            if my_mtime is not None and not args.once and me.stat().st_mtime != my_mtime:
+                log("feed script updated - restarting into the new version")
+                os.execv(sys.executable, [sys.executable, str(me)] + sys.argv[1:])
+        except OSError as ex_re:
+            log("could not restart into the new version (%s)" % ex_re)
+            my_mtime = None
         laptop = not args.demo and not args.export_pos      # the cloud run publishes these files; the laptop falls back to them
         if not args.demo:
             # our copy may be fine but old (Yahoo / CBOE quietly blocking this PC): the cloud's newer copy wins
