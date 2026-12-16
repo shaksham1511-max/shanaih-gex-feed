@@ -1,0 +1,73 @@
+name: GEX feed
+
+# Runs the Shanaih options feed every 5 minutes while ES trades (Sun 22:00 UTC - Fri 22:00 UTC)
+# and keeps the ES / NQ GEX archive in data/archive. The laptop pulls it with shanaih_cloud_sync.py.
+on:
+  schedule:
+    - cron: "*/5 * * * 1-5"
+    - cron: "*/5 22,23 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: gex-feed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: pip install --quiet yfinance tzdata
+
+      - name: Restore learned dealer-side state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/.flow_*.json
+            data/.basis_*.json
+            data/.state_*.json
+            data/.good_oi_*.json
+            data/.pos_v1_*
+          key: feed-state-${{ github.run_id }}
+          restore-keys: feed-state-
+
+      - name: Run feed once
+        env:
+          LSE_KEY: ${{ secrets.LSE_KEY }}
+        run: python garuda_options_feed.py --once --roots ES NQ --out data
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/.flow_*.json
+            data/.basis_*.json
+            data/.state_*.json
+            data/.good_oi_*.json
+            data/.pos_v1_*
+          key: feed-state-${{ github.run_id }}
+
+      - name: Commit archive
+        run: |
+          git config user.name  "shanaih-feed"
+          git config user.email "shanaih-feed@users.noreply.github.com"
+          git add data/archive/*_flow_*.jsonl || true
+          if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
+          git commit -m "feed $(date -u +%Y-%m-%dT%H:%MZ)" --quiet
+          for i in 1 2 3 4 5; do
+            git pull --rebase --quiet && git push --quiet && exit 0
+            sleep $((i * 5))
+          done
+          exit 1

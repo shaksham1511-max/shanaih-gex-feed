@@ -1,0 +1,6 @@
+# only the 2-minute GEX archive is kept in the repo
+data/*
+!data/archive/
+data/archive/*
+!data/archive/*_flow_*.jsonl
+__pycache__/
