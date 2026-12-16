@@ -734,7 +734,8 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
             "pvol": int(res.get("put_vol_total", 0)),
             "iv": round(float(res.get("iv_pct", 0.0)), 3),
             "top": bars_compact,
-            "walls": res.get("walls", [])
+            "walls": res.get("walls", []),
+            "wv": 2 if res.get("walls") else 0       # 2 = walls fixed for the session (older feed copies wrote none / other walls)
         }
         with open(arch / ("%s_flow_%s.jsonl" % (root, date_et)), "a", encoding="utf-8") as jf:
             jf.write(json.dumps(snap_rec) + "\n")
@@ -1537,6 +1538,8 @@ def fetch_yahoo(root, args):
                             export_positioning(Path(args.export_pos), root, pos, now_et().date())   # cloud side
                         if ok:
                             src += " + walls:cboe " + pos["src"] + (" + iv:index" if res.get("iv_src") == "index" else "")
+                            if res.get("walls"):
+                                src += " + walls:session"
                             marker = folder / (".pos_v1_%s" % root)
                             if not marker.exists():      # all-expiry GEX is bigger: let the chart re-learn its bar scale once
                                 try:
@@ -1903,7 +1906,11 @@ def main():
         try:
             if my_mtime is not None and not args.once and me.stat().st_mtime != my_mtime:
                 log("feed script updated - restarting into the new version")
-                os.execv(sys.executable, [sys.executable, str(me)] + sys.argv[1:])
+                import subprocess
+                subprocess.Popen([sys.executable, str(me)] + sys.argv[1:])     # same window; paths with spaces are quoted
+                if _lock_fh is not None:
+                    _lock_fh.close()
+                os._exit(0)
         except OSError as ex_re:
             log("could not restart into the new version (%s)" % ex_re)
             my_mtime = None
