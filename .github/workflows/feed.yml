@@ -28,7 +28,7 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install --quiet yfinance tzdata
+        run: pip install --quiet -r requirements.txt
 
       - name: Restore learned dealer-side state
         uses: actions/cache/restore@v4
@@ -48,7 +48,7 @@ jobs:
         run: python garuda_options_feed.py --once --roots ES NQ --out data
 
       - name: Save state
-        if: always()
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: |
