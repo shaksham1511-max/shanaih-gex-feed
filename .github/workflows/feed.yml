@@ -2,6 +2,8 @@ name: GEX feed
 
 # Runs the Shanaih options feed every 5 minutes while ES trades (Sun 22:00 UTC - Fri 22:00 UTC)
 # and keeps the ES / NQ GEX archive in data/archive. The laptop pulls it with shanaih_cloud_sync.py.
+# GitHub's timer is unreliable on new repos (runs can start hours late), so each run also starts the
+# next one itself at the next 5-minute mark ("Start the next run"). The timer stays as a backup / restart.
 on:
   schedule:
     - cron: "*/5 * * * 1-5"
@@ -14,11 +16,12 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -82,3 +85,17 @@ jobs:
             sleep $((i * 5))
           done
           exit 1
+
+      - name: Start the next run (at the next 5-minute mark, while ES trades)
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dow=$(date -u +%u); hh=$(date -u +%H)      # 1 = Mon ... 7 = Sun
+          if [ "$dow" = 6 ] || { [ "$dow" = 5 ] && [ "$hh" -ge 22 ]; } || { [ "$dow" = 7 ] && [ "$hh" -lt 22 ]; }; then
+            echo "ES closed (weekend): chain stops here, the Sunday 22:00 UTC timer restarts it"; exit 0
+          fi
+          now=$(date -u +%s); wait=$(( 300 - now % 300 + 15 ))
+          [ "$wait" -gt 315 ] && wait=315
+          echo "next run in ${wait}s"; sleep "$wait"
+          gh workflow run feed.yml --repo "${{ github.repository }}" --ref main
