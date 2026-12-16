@@ -1030,16 +1030,13 @@ def cboe_positioning(root, spot, args):
         # CBOE blocks some connections (Cloudflare "you have been blocked"): use the chain the cloud feed fetched
         return cloud_positioning(root, args)
     log("%s: positioning from CBOE %s, expiries up to %d days" % (root, " + ".join(used), max_days))
-    pos = {"opts": opts, "src": "+".join(u.split("(")[0] for u in used)}
-    if getattr(args, "export_pos", None):
-        export_positioning(Path(args.export_pos), root, pos, today)
-    return pos
+    return {"opts": opts, "src": "+".join(u.split("(")[0] for u in used)}
 
 
 # ---- CBOE chain shared through the cloud feed (GitHub: shanaih-gex-feed, branch "live")
 CLOUD_POS_URL = "https://raw.githubusercontent.com/shaksham1511-max/shanaih-gex-feed/live/pos_%s.json.gz"
 CLOUD_POS_MAX_AGE_MIN = 30
-_POS_KEYS = ("sym", "k", "iv", "call", "oi", "vol", "mult", "bid", "ask", "last", "atm", "fwd")
+_POS_KEYS = ("sym", "k", "iv", "call", "oi", "vol", "mult", "bid", "ask", "last", "atm", "fwd", "pos")   # pos = dealer side the cloud learned
 
 
 def export_positioning(folder, root, pos, today):
@@ -1049,7 +1046,7 @@ def export_positioning(folder, root, pos, today):
         folder.mkdir(parents=True, exist_ok=True)
         rows = []
         for o in pos["opts"]:
-            r = [o[k] for k in _POS_KEYS]
+            r = [o.get(k, 0.0) for k in _POS_KEYS]
             r.append((today + dt.timedelta(days=int(o["dte"]))).isoformat())    # expiry date
             rows.append(r)
         doc = {"utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "root": root,
@@ -1089,7 +1086,9 @@ def cloud_positioning(root, args):
         if len(opts) < 40:
             return None
         log("%s: positioning from the cloud's CBOE chain (%s, %.0f min old) - CBOE blocks this connection" % (root, doc.get("src", ""), age))
-        return {"opts": opts, "src": "cloud " + doc.get("src", "")}
+        # the cloud sees the tape every 5 minutes, also while this machine is off: use ITS dealer side, so the
+        # laptop and the cloud archive give the same walls / flip / GEX (only the flip is re-measured at the live price)
+        return {"opts": opts, "src": "cloud " + doc.get("src", ""), "dealer_from_cloud": "pos" in keys}
     except Exception as ex:
         log("%s: cloud CBOE chain not available (%s)" % (root, ex))
         return None
@@ -1192,8 +1191,9 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
     opts = pos["opts"]
     # price NOW in index points: futures minus the held basis (the index quote is yesterday's close overnight)
     sx0 = (fut - basis) if fut else spot
-    classified = update_flow(folder, root, opts) if folder is not None else 0.0
-    if folder is None:
+    from_cloud = bool(pos.get("dealer_from_cloud"))
+    classified = update_flow(folder, root, opts) if (folder is not None and not from_cloud) else 0.0
+    if folder is None and not from_cloud:
         for o in opts:
             o["pos"] = o["oi"] if o["call"] else -o["oi"]
     step = POS_STEP.get(root, 5.0)
@@ -1391,6 +1391,8 @@ def fetch_yahoo(root, args):
                     pos = cboe_positioning(root, spot, args)
                     if pos:
                         res, ok = apply_positioning(root, res, pos, spot, session_basis, args.top, folder, fut)
+                        if ok and getattr(args, "export_pos", None) and not pos.get("dealer_from_cloud"):
+                            export_positioning(Path(args.export_pos), root, pos, now_et().date())   # cloud side
                         if ok:
                             src += " + walls:cboe " + pos["src"] + (" + iv:index" if res.get("iv_src") == "index" else "")
                             marker = folder / (".pos_v1_%s" % root)
