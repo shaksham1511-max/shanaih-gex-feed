@@ -1832,6 +1832,35 @@ def write_iv_history(folder):
         return False
 
 
+_lock_fh = None
+
+
+def single_instance(folder):
+    """Only one looping feed per folder: two would write every file twice. True if this one may run.
+    Waits up to 20 s, so a feed restarting itself into a new version takes over from its old self."""
+    global _lock_fh
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fh = open(folder / ".feed.lock", "a+")
+    except OSError:
+        return True
+    for _ in range(20):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_fh = fh
+            return True
+        except OSError:
+            time.sleep(1)
+    fh.close()
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="Real options data feed for GarudaOptionsIV ")
     ap.add_argument("--roots", nargs="+", default=["ES", "NQ"], choices=sorted(CONFIG))
@@ -1861,6 +1890,9 @@ def main():
         log("WARNING: tzdata missing - run  pip install tzdata  (using a fixed UTC-5 offset meanwhile)")
     folder = Path(args.out)
     log("writing to %s" % folder)
+    if not args.once and not args.demo and not single_instance(folder):
+        log("another feed window is already running and writing these files - this one stops here (you can close it)")
+        return
     me = Path(__file__).resolve()
     try:
         my_mtime = me.stat().st_mtime
