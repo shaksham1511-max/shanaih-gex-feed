@@ -3,7 +3,8 @@ name: GEX feed
 # Runs the Shanaih options feed every 5 minutes while ES trades (Sun 22:00 UTC - Fri 22:00 UTC)
 # and keeps the ES / NQ GEX archive in data/archive. The laptop pulls it with shanaih_cloud_sync.py.
 # GitHub's timer is unreliable on new repos (runs can start hours late), so each run also starts the
-# next one itself at the next 5-minute mark ("Start the next run"). The timer stays as a backup / restart.
+# next one itself at the next 5-minute mark ("Start the next run"). Over the weekend one run waits (up to 5.5 h at a
+# time) until the Sunday 22:00 UTC open, so the chain never depends on GitHub's late timer. The timer stays as a backup.
 on:
   schedule:
     - cron: "*/5 * * * 1-5"
@@ -21,7 +22,7 @@ permissions:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +47,7 @@ jobs:
           restore-keys: feed-state-
 
       - name: Run feed once
+        timeout-minutes: 10
         env:
           LSE_KEY: ${{ secrets.LSE_KEY }}
         run: python garuda_options_feed.py --once --roots ES NQ --out data --export-pos live
@@ -93,11 +95,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          dow=$(date -u +%u); hh=$(date -u +%H)      # 1 = Mon ... 7 = Sun
+          now=$(date -u +%s); dow=$(date -u +%u); hh=$(date -u +%H)      # 1 = Mon ... 7 = Sun
           if [ "$dow" = 6 ] || { [ "$dow" = 5 ] && [ "$hh" -ge 22 ]; } || { [ "$dow" = 7 ] && [ "$hh" -lt 22 ]; }; then
-            echo "ES closed (weekend): chain stops here, the Sunday 22:00 UTC timer restarts it"; exit 0
+            # ES closed: wait for the Sunday 22:00 UTC open (at most 5.5 h per run), then carry on
+            open=$(date -u -d "$( [ "$dow" = 7 ] && echo today || echo 'next sunday' ) 22:00" +%s)
+            wait=$(( open - now )); [ "$wait" -gt 19800 ] && wait=19800; [ "$wait" -lt 60 ] && wait=60
+            echo "ES closed - next run in $((wait / 60)) min"
+          else
+            wait=$(( 300 - now % 300 + 15 )); [ "$wait" -gt 315 ] && wait=315
+            echo "next run in ${wait}s"
           fi
-          now=$(date -u +%s); wait=$(( 300 - now % 300 + 15 ))
-          [ "$wait" -gt 315 ] && wait=315
-          echo "next run in ${wait}s"; sleep "$wait"
-          gh workflow run feed.yml --repo "${{ github.repository }}" --ref main
+          sleep "$wait"
+          for i in 1 2 3 4 5 6; do
+            gh workflow run feed.yml --repo "${{ github.repository }}" --ref main && exit 0
+            echo "start failed - retry $i"; sleep $((i * 15))
+          done
+          exit 1
