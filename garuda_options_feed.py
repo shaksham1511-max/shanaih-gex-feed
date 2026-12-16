@@ -486,6 +486,31 @@ def hold(root, folder, key, new, threshold):
     return new, True
 
 
+_cloud_basis_cache = {}
+
+
+def cloud_basis(root):
+    """The cloud feed's futures gap (session_basis) if its file is fresh, else None. Cached for 2 minutes."""
+    import urllib.request
+    hit = _cloud_basis_cache.get(root)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    val = None
+    try:
+        req = urllib.request.Request(CLOUD_FILE_URL % ("%s.csv" % root) + "?t=%d" % int(time.time()),
+                                     headers={"User-Agent": "shanaih-feed", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            head = resp.read(4000).decode("utf-8", "replace").splitlines()[:14]
+        kv = dict(ln.split(",", 1) for ln in head if "," in ln and not ln.startswith("#"))
+        made = dt.datetime.strptime(kv["updated_utc"].strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        if (dt.datetime.now(dt.timezone.utc) - made).total_seconds() <= CLOUD_FILE_MAX_AGE_MIN * 60:
+            val = float(kv["session_basis"])
+    except Exception:
+        val = None
+    _cloud_basis_cache[root] = (time.time(), val)
+    return val
+
+
 def market_refs(root, yf, folder, args):
     """Index level and index-to-futures gap, both from same-time prices."""
     cfg = CONFIG[root]
@@ -509,6 +534,10 @@ def market_refs(root, yf, folder, args):
         fut = _last_price(yf, cfg["fut"])
     except Exception:
         fut = None
+    if not getattr(args, "export_pos", None):
+        cb = cloud_basis(root)          # laptop: the cloud's gap, so both put every strike at the same ES price
+        if cb is not None:
+            basis = cb
     return idx, spot, fut, raw_basis, basis, changed
 
 
@@ -610,9 +639,11 @@ def write_feed(folder, root, expiry, spot, fut, raw_basis, session_basis, basis_
             "raw_k": raw_k
         }
 
-        lines.append("profile,%.2f,%.2f,%.1f,%d,%d,%d,%d,%d,%.2f,%.2f" % (
-            fut_k, val_m, rel_pct, coi, poi, cvol, pvol, delta_contracts, raw_k, abs_gex
-        ))
+        row = "profile,%.2f,%.2f,%.1f,%d,%d,%d,%d,%d,%.2f,%.2f" % (
+            fut_k, val_m, rel_pct, coi, poi, cvol, pvol, delta_contracts, raw_k, abs_gex)
+        if len(p_row) > 11:      # call gamma / put gamma at this strike ($M per 1%, side-independent)
+            row += ",%.2f,%.2f" % (p_row[10], p_row[11])
+        lines.append(row)
 
     try:
         state_file.write_text(json.dumps(new_state), encoding="utf-8")
@@ -702,7 +733,8 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
             "cvol": int(res.get("call_vol_total", 0)),
             "pvol": int(res.get("put_vol_total", 0)),
             "iv": round(float(res.get("iv_pct", 0.0)), 3),
-            "top": bars_compact
+            "top": bars_compact,
+            "walls": res.get("walls", [])
         }
         with open(arch / ("%s_flow_%s.jsonl" % (root, date_et)), "a", encoding="utf-8") as jf:
             jf.write(json.dumps(snap_rec) + "\n")
@@ -951,10 +983,16 @@ def _parse_occ(sym):
 
 def cboe_positioning(root, spot, args):
     """Every usable option (index + ETF, up to --pos-days) as dicts, or None.
+    Laptop: the cloud's chain WITH its dealer side comes first, so the laptop and the cloud archive give the same
+    walls / GEX / flip and the GEX history on the chart never switches between two different calculations.
     Implied vol is solved HERE from each option's own bid/ask mid on the same clock the rest of the feed uses
     (trading minutes, 252 days): CBOE's own iv column uses a different clock and made 0DTE vol look ~2x too high."""
     if spot is None or spot <= 0 or root not in POS_CHAINS:
         return None
+    if not getattr(args, "export_pos", None) and not getattr(args, "demo", False):
+        pos = cloud_positioning(root, args, quiet=True)
+        if pos and pos.get("dealer_from_cloud"):
+            return pos
     now = now_et()
     today = now.date()
     max_days = max(1, int(getattr(args, "pos_days", 35)))
@@ -1108,7 +1146,10 @@ def export_positioning(folder, root, pos, today):
         log("%s: positioning not exported (%s)" % (root, ex))
 
 
-def cloud_positioning(root, args):
+_cloud_pos_said = {}
+
+
+def cloud_positioning(root, args, quiet=False):
     """Laptop side: the cloud feed's CBOE chain, if it is fresh. None if it is missing or older than 30 minutes."""
     import gzip
     import urllib.request
@@ -1119,7 +1160,9 @@ def cloud_positioning(root, args):
         made = dt.datetime.strptime(doc["utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
         age = (dt.datetime.now(dt.timezone.utc) - made).total_seconds() / 60.0
         if age > CLOUD_POS_MAX_AGE_MIN:
-            log("%s: cloud CBOE chain is %.0f min old - not used" % (root, age))
+            if not quiet or _cloud_pos_said.get(root) != "old":
+                log("%s: cloud CBOE chain is %.0f min old - not used" % (root, age))
+            _cloud_pos_said[root] = "old"
             return None
         now = now_et()
         today = now.date()
@@ -1136,12 +1179,18 @@ def cloud_positioning(root, args):
             opts.append(o)
         if len(opts) < 40:
             return None
-        log("%s: positioning from the cloud's CBOE chain (%s, %.0f min old) - CBOE blocks this connection" % (root, doc.get("src", ""), age))
+        if not quiet:
+            log("%s: positioning from the cloud's CBOE chain (%s, %.0f min old) - CBOE blocks this connection" % (root, doc.get("src", ""), age))
+        elif _cloud_pos_said.get(root) != "ok":
+            log("%s: walls / GEX / flip from the cloud's CBOE chain and dealer side (%.0f min old) - same as the cloud archive" % (root, age))
+        _cloud_pos_said[root] = "ok"
         # the cloud sees the tape every 5 minutes, also while this machine is off: use ITS dealer side, so the
         # laptop and the cloud archive give the same walls / flip / GEX (only the flip is re-measured at the live price)
         return {"opts": opts, "src": "cloud " + doc.get("src", ""), "dealer_from_cloud": "pos" in keys}
     except Exception as ex:
-        log("%s: cloud CBOE chain not available (%s)" % (root, ex))
+        if not quiet or _cloud_pos_said.get(root) != "err":
+            log("%s: cloud CBOE chain not available (%s)" % (root, ex))
+        _cloud_pos_said[root] = "err"
         return None
 
 
@@ -1269,6 +1318,9 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
         levels.append((b, "callwall", "Call wall %d (all expiries)" % (i + 1)))
     for i, (_, b) in enumerate(below):
         levels.append((b, "putwall", "Put wall %d (all expiries)" % (i + 1)))
+    # the walls with their own option gamma ($M per 1%): calls above price (+), puts below (-) - what the chart draws
+    res["walls"] = [[round(b + basis, 2), round(g / 1e6, 2), 1] for g, b in above] + \
+                   [[round(b + basis, 2), round(g / 1e6, 2), -1] for g, b in below]
     net = [(e["net"], b) for b, e in buckets.items()]
     hi, lo = max(net), min(net)
     if hi[0] > 0:
@@ -1323,7 +1375,8 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
     for g, b in sorted(net, key=lambda x: x[1]):
         e = buckets[b]
         profile.append((round(b + basis, 2), round(g / 1e6, 2), round(g / max_abs * 100.0, 1),
-                        int(e["coi"]), int(e["poi"]), int(e["cvol"]), int(e["pvol"]), b, b, round(g, 2)))
+                        int(e["coi"]), int(e["poi"]), int(e["cvol"]), int(e["pvol"]), b, b, round(g, 2),
+                        round(e["cg"] / 1e6, 2), round(e["pg"] / 1e6, 2)))
     res["profile"] = profile
     tot = sum(g for g, _ in net)
     res["total_gex_m"] = round(tot / 1e6, 2)
