@@ -4,3 +4,4 @@ data/*
 data/archive/*
 !data/archive/*_flow_*.jsonl
 __pycache__/
+lse_key.txt
