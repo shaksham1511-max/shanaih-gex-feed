@@ -52,7 +52,17 @@ CONFIG = {
 
 
 def log(msg):
-    print(time.strftime("%H:%M:%S"), msg, flush=True)
+    line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
+    print(line, flush=True)
+    if os.name == "nt":                     # laptop: keep a copy of the window's text in feed.log (last ~300 KB)
+        try:
+            lp = Path(__file__).resolve().parent / "feed.log"
+            if lp.exists() and lp.stat().st_size > 300_000:
+                lp.replace(lp.with_suffix(".log.old"))
+            with open(lp, "a", encoding="utf-8") as fh:
+                fh.write(time.strftime("%Y-%m-%d ") + line + "\n")
+        except OSError:
+            pass
 
 
 # ----------------------------------------------------------------------------- custom level tuple
@@ -400,6 +410,7 @@ def compute_feed(chain, spot, T, basis=0.0, top=2, scale=1.0):
         entry = merged[k]
         level_tuples.append(LevelTuple(entry[0], entry[1], entry[2], entry[3], entry[4]))
 
+    king_g, king_k = max(net, key=lambda x: abs(x[0])) if net else (0.0, fwd)
     return {
         "fwd": fwd,
         "iv_pct": iv_atm * 100.0,
@@ -409,6 +420,10 @@ def compute_feed(chain, spot, T, basis=0.0, top=2, scale=1.0):
         "profile": profile,
         "total_gex_m": round(total_gex_m, 2),
         "total_gex_abs": round(total_gex_val, 2),
+        "king_node": round(king_k + basis, 2),
+        "king_val_m": round(king_g / 1e6, 2),
+        "king_front_node": round(king_k + basis, 2),
+        "king_front_val_m": round(king_g / 1e6, 2),
         "call_oi_total": int(tot_coi),
         "put_oi_total": int(tot_poi),
         "pcr_oi": round(pcr_oi, 2),
@@ -589,6 +604,12 @@ def write_feed(folder, root, expiry, spot, fut, raw_basis, session_basis, basis_
         "straddle_now,%.3f" % res["straddle_now"],
         "total_gex_m,%.2f" % res.get("total_gex_m", 0.0),
         "total_gex_abs,%.2f" % res.get("total_gex_abs", 0.0),
+        "front_gex_m,%.2f" % res.get("front_gex_m", 0.0),
+        "total_gex_35d_m,%.2f" % res.get("total_gex_35d_m", 0.0),
+        "king_node,%.2f" % res.get("king_node", 0.0),
+        "king_val_m,%.2f" % res.get("king_val_m", 0.0),
+        "king_front_node,%.2f" % res.get("king_front_node", 0.0),
+        "king_front_val_m,%.2f" % res.get("king_front_val_m", 0.0),
         "call_oi_total,%d" % res.get("call_oi_total", 0),
         "put_oi_total,%d" % res.get("put_oi_total", 0),
         "pcr_oi,%.2f" % res.get("pcr_oi", 1.0),
@@ -725,6 +746,11 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
             "gex_m": round(tot_gex, 2),
             "regime": regime,
             "flip": round(flip_px, 2),
+            "king": round(float(res.get("king_node", 0.0)), 2),
+            "king_m": round(float(res.get("king_val_m", 0.0)), 2),
+            "king_front": round(float(res.get("king_front_node", 0.0)), 2),
+            "king_front_m": round(float(res.get("king_front_val_m", 0.0)), 2),
+            "gex_35d_m": round(float(res.get("total_gex_35d_m", 0.0)), 2),
             "cw1": round(cw1_px, 2),
             "pw1": round(pw1_px, 2),
             "coi": int(res.get("call_oi_total", 0)),
@@ -735,7 +761,7 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
             "iv": round(float(res.get("iv_pct", 0.0)), 3),
             "top": bars_compact,
             "walls": res.get("walls", []),
-            "wv": 2 if res.get("walls") else 0       # 2 = walls fixed for the session (older feed copies wrote none / other walls)
+            "wv": 3 if res.get("walls") else 0       # 3 = unified 0-7D pure-OI flip, clustered walls & King Node
         }
         with open(arch / ("%s_flow_%s.jsonl" % (root, date_et)), "a", encoding="utf-8") as jf:
             jf.write(json.dumps(snap_rec) + "\n")
@@ -949,7 +975,7 @@ def merge_nasdaq_chain(root, sym, exp_s, scale, chain):
 # (15 min delay, full open interest). IV, straddle and 16-delta levels still come from the nearest expiry as before.
 # If CBOE cannot be reached the old single-expiry levels are kept.
 POS_CHAINS = {"NQ": [("_NDX", True), ("QQQ", False)], "ES": [("_SPX", True), ("SPY", False)]}
-POS_STEP = {"NQ": 25.0, "ES": 5.0}       # index strike grid the ETF strikes are bucketed onto
+POS_STEP = {"NQ": 50.0, "ES": 5.0}       # index strike grid the ETF strikes are bucketed onto (50pt eliminates NQ 25pt toothpicks)
 
 
 def _cboe_json(sym):
@@ -1090,10 +1116,9 @@ def _last_key(text):
     return ""
 
 
-def cloud_file(folder, name, fresh_by_stamp):
-    """Laptop side: when this PC cannot reach the data (network down, Yahoo / CBOE blocking it), copy the cloud
-    feed's finished file instead. ES.csv / NQ.csv only if the cloud wrote them in the last 20 minutes;
-    VIX.csv / IVHIST.csv only if the cloud's copy is newer than ours. True when the file was replaced."""
+def cloud_file(folder, name, fresh_by_stamp, max_age_min=CLOUD_FILE_MAX_AGE_MIN, compare_stamp=False):
+    """Laptop side: copy the cloud feed's finished file from GitHub live branch.
+    True when the local file was replaced."""
     import urllib.request
     try:
         req = urllib.request.Request(CLOUD_FILE_URL % name + "?t=%d" % int(time.time()),
@@ -1103,15 +1128,25 @@ def cloud_file(folder, name, fresh_by_stamp):
         target = folder / name
         if fresh_by_stamp:
             made = None
+            made_str = ""
             for ln in text.splitlines()[:6]:
                 if ln.startswith("updated_utc,"):
-                    made = dt.datetime.strptime(ln.split(",", 1)[1].strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                    made_str = ln.split(",", 1)[1].strip()
+                    made = dt.datetime.strptime(made_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
             if made is None:
                 return False
             age = (dt.datetime.now(dt.timezone.utc) - made).total_seconds() / 60.0
-            if age > CLOUD_FILE_MAX_AGE_MIN:
+            if max_age_min is not None and age > max_age_min:
                 log("%s: cloud copy is %.0f min old - not used" % (name, age))
                 return False
+            if compare_stamp and target.exists():
+                mine = target.read_text(encoding="utf-8", errors="replace")
+                mine_str = ""
+                for ln in mine.splitlines()[:6]:
+                    if ln.startswith("updated_utc,"):
+                        mine_str = ln.split(",", 1)[1].strip()
+                if mine_str == made_str and mine == text:
+                    return False
             tag = "%.0f min old" % age
         else:
             mine = target.read_text(encoding="utf-8") if target.exists() else ""
@@ -1253,27 +1288,34 @@ def update_flow(folder, root, opts):
     return classified
 
 
-def _signed_gex(opts, sx, max_dte=None):
+def _signed_gex(opts, sx, max_dte=None, pure_oi=True):
     t = 0.0
     for o in opts:
         if max_dte is not None and o["dte"] > max_dte:
             continue
-        t += b76_gamma(sx, o["k"], o["T"], o["iv"]) * o["pos"] * sx * sx * 0.01 * o["mult"]
+        pos = (o["oi"] if o["call"] else -o["oi"]) if pure_oi else o["pos"]
+        t += b76_gamma(sx, o["k"], o["T"], o["iv"]) * pos * sx * sx * 0.01 * o["mult"]
     return t
 
 
-def find_flip(opts, spot, max_dte):
-    """Zero of dealer gamma nearest the current price, from options up to max_dte days. None if there is none within 4%."""
-    grid = [spot * (0.96 + 0.0005 * i) for i in range(161)]
-    vals = [_signed_gex(opts, x, max_dte) for x in grid]
-    best = None
+def find_flip(opts, spot, max_dte, pure_oi=True, pct=0.12):
+    """Primary zero-gamma crossing (- to + preferred) nearest current price within +-pct (default +-12%)."""
+    if spot <= 0:
+        return None
+    n_steps = int(2.0 * pct / 0.0005) + 1
+    grid = [spot * (1.0 - pct + 0.0005 * i) for i in range(n_steps)]
+    vals = [_signed_gex(opts, x, max_dte, pure_oi=pure_oi) for x in grid]
+    pos_roots = []
+    any_roots = []
     for i in range(len(grid) - 1):
         g1, g2 = vals[i], vals[i + 1]
         if g1 == 0 or g1 * g2 < 0:
             r = grid[i] if g1 == 0 else grid[i] + (grid[i + 1] - grid[i]) * abs(g1) / (abs(g1) + abs(g2))
-            if best is None or abs(r - spot) < abs(best - spot):
-                best = r
-    return best
+            any_roots.append(r)
+            if g2 > g1:
+                pos_roots.append(r)
+    cands = pos_roots if pos_roots else any_roots
+    return min(cands, key=lambda r: abs(r - spot)) if cands else None
 
 
 def log_flip(folder, root, fut, flip_fut, gex_m):
@@ -1304,71 +1346,123 @@ def session_open_price(folder, root, sess, fut):
     return float(fut) if fut else 0.0
 
 
-def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None):
-    """Walls / gamma strikes / flip / profile from all expiries (index + ETF) with tape-learned dealer side."""
+def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None, keep_theta=False):
+    """Unified 0-7D Pure-OI Flip + Regime, Skylit-clustered Call/Put Walls, and King Node (Front + 0-7D)."""
     opts = pos["opts"]
-    # price NOW in index points: futures minus the held basis (the index quote is yesterday's close overnight)
-    sx0 = (fut - basis) if fut else spot
+    sx0 = (fut - basis) if (fut and spot and abs((fut - basis) - spot) / spot <= 0.05) else spot
     from_cloud = bool(pos.get("dealer_from_cloud"))
     classified = update_flow(folder, root, opts) if (folder is not None and not from_cloud) else 0.0
-    if folder is None and not from_cloud:
-        for o in opts:
-            o["pos"] = o["oi"] if o["call"] else -o["oi"]
-    step = POS_STEP.get(root, 5.0)
-    buckets = {}
     for o in opts:
-        b = round(round(o["k"] / step) * step, 2)
-        e = buckets.setdefault(b, {"cg": 0.0, "pg": 0.0, "net": 0.0, "coi": 0.0, "poi": 0.0, "cvol": 0.0, "pvol": 0.0})
-        g1 = b76_gamma(sx0, o["k"], o["T"], o["iv"]) * sx0 * sx0 * 0.01 * o["mult"]   # $ gamma of ONE contract per 1%
-        e["net"] += g1 * o["pos"]
-        if o["call"]:
-            e["cg"] += g1 * o["oi"]; e["coi"] += o["oi"]; e["cvol"] += o["vol"]
-        else:
-            e["pg"] += g1 * o["oi"]; e["poi"] += o["oi"]; e["pvol"] += o["vol"]
+        if "pos" not in o or folder is None and not from_cloud:
+            o["pos"] = o["oi"] if o["call"] else -o["oi"]
+
+    # Choose active intraday gamma horizon: 0-7 DTE (expand to 14 DTE only if fewer than 2 expiries available)
+    dtes_7 = {o["dte"] for o in opts if o["dte"] <= 7}
+    book_dte = 7 if len(dtes_7) >= 2 else 14
+    book_opts = [o for o in opts if o["dte"] <= book_dte] or list(opts)
+    front_dte = min(o["dte"] for o in book_opts)
+    front_opts = [o for o in book_opts if o["dte"] == front_dte]
+
+    step = POS_STEP.get(root, 5.0)
+
+    def _agg_buckets(subset):
+        bks = {}
+        for o in subset:
+            b = round(round(o["k"] / step) * step, 2)
+            e = bks.setdefault(b, {"cg": 0.0, "pg": 0.0, "net": 0.0, "coi": 0.0, "poi": 0.0, "cvol": 0.0, "pvol": 0.0})
+            g1 = b76_gamma(sx0, o["k"], o["T"], o["iv"]) * sx0 * sx0 * 0.01 * o["mult"]
+            oi_signed = o["oi"] if o["call"] else -o["oi"]
+            e["net"] += g1 * oi_signed
+            if o["call"]:
+                e["cg"] += g1 * o["oi"]; e["coi"] += o["oi"]; e["cvol"] += o["vol"]
+            else:
+                e["pg"] += g1 * o["oi"]; e["poi"] += o["oi"]; e["pvol"] += o["vol"]
+        return bks
+
+    buckets = _agg_buckets(book_opts)
+    front_buckets = _agg_buckets(front_opts)
     if len(buckets) < 10:
         return res, False
 
-    levels = []
-    # WALLS, fixed for the session (picked once, at the session's open, then kept all session):
-    #   2 call walls = the 2 strikes ABOVE the open with the most call gamma (blue)
-    #   2 put walls  = the 2 strikes BELOW the open with the most put gamma (pink)
-    # Being fixed, they are known before price gets there and do not appear / vanish as price crosses them.
-    # The cloud picks them; the laptop takes the cloud's pick, so both always show the same 4.
-    sess = (now_et() + dt.timedelta(hours=6)).date().isoformat()      # trading session: starts 18:00 ET
-    fixed = pos.get("walls_fixed") if from_cloud else None
-    if not fixed or fixed.get("sess") != sess:
-        st = load_state(root, folder) if folder is not None else {}
-        fixed = st.get("walls_fixed")
-        if not fixed or fixed.get("sess") != sess:
-            ref = session_open_price(folder, root, sess, fut) - basis     # the open, in index points
-            ups = sorted(((e["cg"], b) for b, e in buckets.items() if b > ref and e["cg"] > 0), reverse=True)[:2]
-            dns = sorted(((e["pg"], b) for b, e in buckets.items() if b < ref and e["pg"] > 0), reverse=True)[:2]
-            fixed = {"sess": sess, "open": round(ref + basis, 2), "calls": [b for _, b in ups], "puts": [b for _, b in dns]}
-            log("%s: walls for the session %s (open %.2f): calls %s | puts %s" % (root, sess, ref + basis,
-                ", ".join("%.2f" % (b + basis) for b in fixed["calls"]), ", ".join("%.2f" % (b + basis) for b in fixed["puts"])))
-        if folder is not None and st.get("walls_fixed") != fixed:
-            st["walls_fixed"] = fixed
-            save_state(root, folder, st)
-    pos["walls_fixed"] = fixed                      # exported with the chain (cloud) for the laptop
-    walls = []
-    for i, b in enumerate(fixed.get("calls", [])):
-        e = buckets.get(b, {"cg": 0.0})
-        levels.append((b, "callwall", "Call wall %d (session)" % (i + 1)))
-        walls.append([round(b + basis, 2), round(e["cg"] / 1e6, 2), 1])
-    for i, b in enumerate(fixed.get("puts", [])):
-        e = buckets.get(b, {"pg": 0.0})
-        levels.append((b, "putwall", "Put wall %d (session)" % (i + 1)))
-        walls.append([round(b + basis, 2), round(e["pg"] / 1e6, 2), -1])
-    res["walls"] = walls                            # what the chart draws: +call gamma / -put gamma at each wall
-    net = [(e["net"], b) for b, e in buckets.items()]
-    hi, lo = max(net), min(net)
-    if hi[0] > 0:
-        levels.append((hi[1], "gexpos", "Gamma + strike"))
-    if lo[0] < 0:
-        levels.append((lo[1], "gexneg", "Gamma - strike"))
+    # Tight Skylit-style cluster window around spot (+-4.5%, fallback +-7.5% if sparse)
+    win_buckets = {b: e for b, e in buckets.items() if abs(b - sx0) / sx0 <= 0.045}
+    if len(win_buckets) < 20:
+        win_buckets = {b: e for b, e in buckets.items() if abs(b - sx0) / sx0 <= 0.075}
+    if not win_buckets:
+        win_buckets = buckets
+    win_front = {b: e for b, e in front_buckets.items() if abs(b - sx0) / sx0 <= 0.045} or front_buckets
 
-    # IV and straddle from the REAL index options (NDX / SPX), not the ETF proxy: nearest expiry with 2h+ left,
-    # average implied vol of the calls and puts at the 2 strikes nearest the current price
+    # Unified regime + net GEX + Flip all from exact same Pure-OI book_opts curve
+    tot_book = _signed_gex(book_opts, sx0, max_dte=book_dte, pure_oi=True)
+    tot_front = sum(e["net"] for e in front_buckets.values())
+    tot_35d = _signed_gex(opts, sx0, max_dte=None, pure_oi=True)
+    flip = find_flip(book_opts, sx0, book_dte, pure_oi=True, pct=0.12)
+
+    # Dynamic Skylit-style Call Walls (+Net GEX) and Put Walls (-Net GEX) in the active window
+    pos_strikes = sorted(((e["net"], b) for b, e in win_buckets.items() if e["net"] > 0), reverse=True)
+    if len(pos_strikes) < top:
+        pos_strikes = sorted(((e["cg"], b) for b, e in win_buckets.items() if b >= sx0 - step and e["cg"] > 0), reverse=True)
+    cw_list = [b for _, b in pos_strikes[:top]]
+
+    neg_strikes = sorted(((e["net"], b) for b, e in win_buckets.items() if e["net"] < 0))
+    if len(neg_strikes) >= top:
+        pw_list = [b for _, b in neg_strikes[:top]]
+    elif len(neg_strikes) == 1:
+        extra_pw = [b for _, b in sorted(((e["pg"], b) for b, e in win_buckets.items() if b <= sx0 + step and b != neg_strikes[0][1]), reverse=True)][:top - 1]
+        pw_list = [neg_strikes[0][1]] + extra_pw
+    else:
+        pw_list = [b for _, b in sorted(((e["pg"], b) for b, e in win_buckets.items() if b <= sx0 + step and e["pg"] > 0), reverse=True)[:top]]
+
+    # King Node: max |Net GEX| in 0-7D window AND on Front Expiration (Skylit style)
+    king_b, king_e = max(win_buckets.items(), key=lambda kv: abs(kv[1]["net"]))
+    king_m = round(king_e["net"] / 1e6, 2)
+    fking_b, fking_e = max(win_front.items(), key=lambda kv: abs(kv[1]["net"]))
+    fking_m = round(fking_e["net"] / 1e6, 2)
+
+    levels = []
+    walls = []
+    placed = {}
+    for i, b in enumerate(cw_list):
+        net_m = win_buckets[b]["net"] / 1e6
+        lbl = "Call wall %d (%+.0fM)" % (i + 1, net_m)
+        if abs(b - king_b) < 1e-6:
+            lbl = "King ★ + " + lbl
+        placed[round(b, 2)] = (b, "callwall", lbl)
+        walls.append([round(b + basis, 2), round(net_m, 2), 1])
+    for i, b in enumerate(pw_list):
+        net_m = win_buckets[b]["net"] / 1e6
+        lbl = "Put wall %d (%+.0fM)" % (i + 1, net_m)
+        if abs(b - king_b) < 1e-6:
+            lbl = "King ★ + " + lbl
+        if round(b, 2) in placed:
+            placed[round(b, 2)] = (b, placed[round(b, 2)][1], placed[round(b, 2)][2] + " / " + lbl)
+        else:
+            placed[round(b, 2)] = (b, "putwall", lbl)
+        walls.append([round(b + basis, 2), round(net_m, 2), -1])
+
+    if round(king_b, 2) not in placed:
+        ktype = "gexpos" if king_e["net"] >= 0 else "gexneg"
+        placed[round(king_b, 2)] = (king_b, ktype, "King Node ★ (%+.0fM)" % king_m)
+    if round(fking_b, 2) not in placed:
+        ftype = "gexpos" if fking_e["net"] >= 0 else "gexneg"
+        placed[round(fking_b, 2)] = (fking_b, ftype, "Front King ★ (%+.0fM)" % fking_m)
+    else:
+        _, kt, kl = placed[round(fking_b, 2)]
+        if abs(fking_b - king_b) >= 1e-6 and "Front King" not in kl:
+            placed[round(fking_b, 2)] = (fking_b, kt, kl + " + Front King ★")
+
+    for b in placed:
+        levels.append(placed[b])
+
+    res["walls"] = walls
+    res["king_node"] = round(king_b + basis, 2)
+    res["king_val_m"] = king_m
+    res["king_front_node"] = round(fking_b + basis, 2)
+    res["king_front_val_m"] = fking_m
+    res["front_gex_m"] = round(tot_front / 1e6, 2)
+    res["total_gex_35d_m"] = round(tot_35d / 1e6, 2)
+
+    # IV and straddle from the REAL index options (NDX / SPX), not the ETF proxy: nearest expiry with 2h+ left
     try:
         idx_opts = [o for o in opts if abs(o["mult"] - 100.0) < 1e-6 and o["T"] * DAY_MIN * TRADING_DAYS >= 120]
         if idx_opts:
@@ -1387,19 +1481,18 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
     except Exception as ex_iv:
         log("%s: index IV not used (%s)" % (root, ex_iv))
 
-    # intraday flip: options up to 7 days hold the gamma that moves price today
-    flip = find_flip(opts, sx0, 7)
     if flip is not None:
-        levels.append((flip, "flip", "Gamma flip (0-7d, tape-weighted)"))
+        levels.append((flip, "flip", "Gamma flip (0-%dd OI)" % book_dte))
 
     merged, order = {}, []
-    for lt in res["levels"]:
-        if lt[1] not in ("maxpain", "delta"):
-            continue
-        lab = " + ".join(x for x in str(lt[2]).split(" + ") if "wall" not in x and "Gamma" not in x) or lt[2]
-        key = round(lt[0], 2)
-        merged[key] = [key, lt[1], lab, getattr(lt, "orig_k", lt[0]), getattr(lt, "idx_k", lt[0] - basis)]
-        order.append(key)
+    if keep_theta:
+        for lt in res["levels"]:
+            if lt[1] not in ("maxpain", "delta"):
+                continue
+            lab = " + ".join(x for x in str(lt[2]).split(" + ") if "wall" not in x and "Gamma" not in x) or lt[2]
+            key = round(lt[0], 2)
+            merged[key] = [key, lt[1], lab, getattr(lt, "orig_k", lt[0]), getattr(lt, "idx_k", lt[0] - basis)]
+            order.append(key)
     for p, t, lab in levels:
         key = round(p + basis, 2)
         if key in merged:
@@ -1409,17 +1502,17 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
             order.append(key)
     res["levels"] = [LevelTuple(merged[k][0], merged[k][1], merged[k][2], merged[k][3], merged[k][4]) for k in order]
 
-    max_abs = max(abs(g) for g, _ in net) or 1.0
+    win_net = [(e["net"], b) for b, e in win_buckets.items()]
+    max_abs = max((abs(g) for g, _ in win_net), default=1.0) or 1.0
     profile = []
-    for g, b in sorted(net, key=lambda x: x[1]):
-        e = buckets[b]
+    for g, b in sorted(win_net, key=lambda x: x[1]):
+        e = win_buckets[b]
         profile.append((round(b + basis, 2), round(g / 1e6, 2), round(g / max_abs * 100.0, 1),
                         int(e["coi"]), int(e["poi"]), int(e["cvol"]), int(e["pvol"]), b, b, round(g, 2),
                         round(e["cg"] / 1e6, 2), round(e["pg"] / 1e6, 2)))
     res["profile"] = profile
-    tot = sum(g for g, _ in net)
-    res["total_gex_m"] = round(tot / 1e6, 2)
-    res["total_gex_abs"] = round(tot, 2)
+    res["total_gex_m"] = round(tot_book / 1e6, 2)
+    res["total_gex_abs"] = round(tot_book, 2)
     coi = sum(e["coi"] for e in buckets.values()); poi = sum(e["poi"] for e in buckets.values())
     res["call_oi_total"] = int(coi); res["put_oi_total"] = int(poi)
     res["pcr_oi"] = round(poi / coi, 2) if coi > 0 else 1.0
@@ -1427,8 +1520,9 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None)
     res["put_vol_total"] = int(sum(e["pvol"] for e in buckets.values()))
     if folder is not None and fut:
         log_flip(folder, root, fut, (flip + basis) if flip else None, res["total_gex_m"])
-    log("%s: flip %s  (net dealer gamma %+.0fM, %d contracts of new flow classified)" % (
-        root, ("%.2f" % (flip + basis)) if flip else "none within 4%", tot / 1e6, classified))
+    log("%s: flip %s | 0-%dd OI %+.0fM | King ★ %.2f (%+.0fM) | FrontKing %.2f (%+.0fM)" % (
+        root, ("%.2f" % (flip + basis)) if flip else "none within 12%", book_dte,
+        tot_book / 1e6, king_b + basis, king_m, fking_b + basis, fking_m))
     return res, True
 
 
@@ -1463,6 +1557,12 @@ def flip_report(folder, roots):
 
 def _last_price(yf, sym):
     t = yf.Ticker(sym)
+    try:
+        closes = t.history(period="2d", interval="1m")["Close"].dropna()
+        if len(closes) > 0:
+            return float(closes.iloc[-1])
+    except Exception:
+        pass
     try:
         fi = t.fast_info
         for key in ("last_price", "lastPrice"):
@@ -1539,7 +1639,7 @@ def fetch_yahoo(root, args):
                         if ok:
                             src += " + walls:cboe " + pos["src"] + (" + iv:index" if res.get("iv_src") == "index" else "")
                             if res.get("walls"):
-                                src += " + walls:session"
+                                src += " + walls:0-7d_oi + king"
                             marker = folder / (".pos_v1_%s" % root)
                             if not marker.exists():      # all-expiry GEX is bigger: let the chart re-learn its bar scale once
                                 try:
@@ -1563,7 +1663,18 @@ def fetch_yahoo(root, args):
     raise RuntimeError(last_err or "no chain available")
 
 
-LSE_DEFAULT_KEY = os.environ.get("LSE_KEY", "")   # cloud copy: the key lives in the repo's GitHub Secrets
+def _lse_default_key():
+    """LSE API key: environment LSE_API_KEY, else lse_key.txt next to this script (never kept in the code / repo)."""
+    k = os.environ.get("LSE_API_KEY", "").strip()
+    if k:
+        return k
+    try:
+        return (Path(__file__).resolve().parent / "lse_key.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+LSE_DEFAULT_KEY = _lse_default_key()
 
 
 def fetch_lse(root, args):
@@ -1730,6 +1841,23 @@ def selftest():
     c2, p2 = synthetic_chain(spot, T_half, 0.20, step, 5830.0, 5765.0)
     r2 = compute_feed(normalize_chain(c2, p2, 1.0), spot, T_half, 0.0, 2, scale=1.0)
     check("1d scaling consistent", abs(r2["straddle_1d"] / res["straddle_1d"] - 1) < 0.02)
+
+    # v2 unified Pure-OI Flip + Regime + King Node + Clustered Walls
+    opts_pos = []
+    for o in calls:
+        opts_pos.append({"sym": "SPX_C_%d" % int(o["strike"]), "k": o["strike"], "T": T, "iv": 0.20,
+                         "call": True, "oi": o["openInterest"], "vol": 100.0, "mult": 100.0, "dte": 1,
+                         "bid": 1.0, "ask": 1.2, "last": 1.1, "atm": abs(o["strike"] - spot) / spot, "fwd": spot})
+    for o in puts:
+        opts_pos.append({"sym": "SPX_P_%d" % int(o["strike"]), "k": o["strike"], "T": T, "iv": 0.20,
+                         "call": False, "oi": o["openInterest"], "vol": 100.0, "mult": 100.0, "dte": 1,
+                         "bid": 1.0, "ask": 1.2, "last": 1.1, "atm": abs(o["strike"] - spot) / spot, "fwd": spot})
+    res_v2, ok_v2 = apply_positioning("ES", dict(res), {"opts": opts_pos, "src": "TEST"}, spot, 40.0, top=2, folder=None, fut=spot + 40.0)
+    check("v2 apply_positioning ok", ok_v2)
+    check("v2 has King Node", res_v2.get("king_node", 0) > 5000 and any("King" in lt[2] for lt in res_v2["levels"]))
+    flip_v2 = [lt[0] for lt in res_v2["levels"] if lt[1] == "flip"]
+    check("v2 Flip & Regime match", bool(flip_v2) and ((res_v2["total_gex_m"] >= 0) == (spot + 40.0 >= flip_v2[0])),
+          "(gex=%.1fM, fut=%.1f, flip=%s)" % (res_v2["total_gex_m"], spot + 40.0, flip_v2))
     print("ALL TESTS PASSED" if ok else "SOME TESTS FAILED")
     return 0 if ok else 1
 
@@ -1864,6 +1992,37 @@ def single_instance(folder):
     return False
 
 
+_sync_thread = None
+
+
+def start_archive_sync(here, days):
+    """Copy the cloud's 24h archive into archive\\ in the background (shanaih_cloud_sync.py, next to this script).
+    Runs inside the feed every 5 minutes, so the laptop never depends on the hourly Windows task alone."""
+    global _sync_thread
+    if _sync_thread is not None and _sync_thread.is_alive():
+        return
+    p = here / "shanaih_cloud_sync.py"
+    if not p.exists():
+        return
+
+    def run():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("shanaih_cloud_sync", str(p))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            try:
+                mod.main(days)
+            except TypeError:           # older sync script without the days argument
+                mod.main()
+        except Exception as ex_sync:
+            log("cloud archive sync failed (%s)" % ex_sync)
+
+    import threading
+    _sync_thread = threading.Thread(target=run, name="cloud-sync", daemon=True)
+    _sync_thread.start()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Real options data feed for GarudaOptionsIV ")
     ap.add_argument("--roots", nargs="+", default=["ES", "NQ"], choices=sorted(CONFIG))
@@ -1878,6 +2037,8 @@ def main():
     ap.add_argument("--pos-days", type=int, default=35, help="walls / flip use every expiry up to this many days out (CBOE)")
     ap.add_argument("--no-cboe", action="store_true", help="old behaviour: walls from the nearest expiry only")
     ap.add_argument("--flip-report", action="store_true", help="print whether the gamma flip has worked so far, then exit")
+    ap.add_argument("--cloud-only", action="store_true", help="mirror ES/NQ/VIX/IVHIST and archive from GitHub only")
+    ap.add_argument("--local", action="store_true", help="force local calculation even if .cloud_only exists")
     ap.add_argument("--lse-key", default=LSE_DEFAULT_KEY, help="London Strategic Edge (LSE) live market data API key")
     ap.add_argument("--demo", action="store_true", help="write a synthetic chain (no internet)")
     ap.add_argument("--demo-spot", type=float, default=0.0)
@@ -1901,6 +2062,7 @@ def main():
         my_mtime = me.stat().st_mtime
     except OSError:
         my_mtime = None
+    last_arch_sync = 0.0
     while True:
         # this script was updated on disk: restart into the new version (no need to close and reopen the window)
         try:
@@ -1914,6 +2076,19 @@ def main():
         except OSError as ex_re:
             log("could not restart into the new version (%s)" % ex_re)
             my_mtime = None
+        cloud_only = (args.cloud_only or (folder / ".cloud_only").exists()) and not args.local and not args.demo and not args.export_pos
+        if cloud_only:
+            cloud_file(folder, "VIX.csv", False)
+            cloud_file(folder, "IVHIST.csv", False)
+            for root in args.roots:
+                cloud_file(folder, "%s.csv" % root, True, max_age_min=None, compare_stamp=True)
+            if time.time() - last_arch_sync >= 300:
+                start_archive_sync(me.parent, 30 if last_arch_sync == 0.0 else 2)
+                last_arch_sync = time.time()
+            if args.once:
+                break
+            time.sleep(max(30, args.loop))
+            continue
         laptop = not args.demo and not args.export_pos      # the cloud run publishes these files; the laptop falls back to them
         if not args.demo:
             # our copy may be fine but old (Yahoo / CBOE quietly blocking this PC): the cloud's newer copy wins
@@ -1952,6 +2127,10 @@ def main():
                     log("%s: own fetch failed (%s) - using the cloud feed's file" % (root, ex))
                 else:
                     log("%s: FAILED (%s) - previous file kept" % (root, ex))
+        # laptop: fill archive\\ with the cloud's records every 5 minutes (gaps while this PC was off or offline)
+        if laptop and not args.once and time.time() - last_arch_sync >= 300:
+            start_archive_sync(me.parent, 30 if last_arch_sync == 0.0 else 2)
+            last_arch_sync = time.time()
         if args.once or args.demo:
             break
         time.sleep(max(30, args.loop))

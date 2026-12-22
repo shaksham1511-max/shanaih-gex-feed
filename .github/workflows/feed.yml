@@ -65,6 +65,8 @@ jobs:
           key: feed-state-${{ github.run_id }}
 
       - name: Publish CBOE chain (branch "live", one commit, overwritten each run)
+        # a failed push here must not stop the archive commit below
+        continue-on-error: true
         run: |
           [ -n "$(ls live/pos_*.json.gz 2>/dev/null)" ] || { echo "no chain this run"; exit 0; }
           # the finished files NinjaTrader reads: the laptop copies them when its own fetch fails
@@ -75,18 +77,26 @@ jobs:
           git config user.email "shanaih-feed@users.noreply.github.com"
           git add pos_*.json.gz $(ls ES.csv NQ.csv VIX.csv IVHIST.csv 2>/dev/null)
           git commit -qm "CBOE chain $(date -u +%Y-%m-%dT%H:%MZ)"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live
+          for i in 1 2 3; do
+            git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live && exit 0
+            echo "live push failed - retry $i"; sleep $((i * 10))
+          done
+          exit 1
 
       - name: Commit archive
+        # merges with whatever another run pushed meanwhile (both runs' records are kept), so overlapping runs never conflict
         run: |
           git config user.name  "shanaih-feed"
           git config user.email "shanaih-feed@users.noreply.github.com"
-          git add data/archive/*_flow_*.jsonl || true
-          if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
-          git commit -m "feed $(date -u +%Y-%m-%dT%H:%MZ)" --quiet
           for i in 1 2 3 4 5; do
-            git pull --rebase --quiet && git push --quiet && exit 0
-            sleep $((i * 5))
+            git fetch -q origin main
+            python .github/scripts/merge_archive.py origin/main
+            git reset -q origin/main
+            git add data/archive/*_flow_*.jsonl || true
+            if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
+            git commit -m "feed $(date -u +%Y-%m-%dT%H:%MZ)" --quiet
+            git push --quiet origin HEAD:main && exit 0
+            echo "push failed - retry $i"; sleep $((i * 5))
           done
           exit 1
 
