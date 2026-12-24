@@ -50,7 +50,7 @@ jobs:
         timeout-minutes: 10
         env:
           LSE_KEY: ${{ secrets.LSE_KEY }}
-        run: python garuda_options_feed.py --once --roots ES NQ --out data --export-pos live
+        run: python garuda_options_feed.py --once --roots ES NQ GC --out data --export-pos live
 
       - name: Save state
         if: success()
@@ -70,12 +70,12 @@ jobs:
         run: |
           [ -n "$(ls live/pos_*.json.gz 2>/dev/null)" ] || { echo "no chain this run"; exit 0; }
           # the finished files NinjaTrader reads: the laptop copies them when its own fetch fails
-          for f in ES.csv NQ.csv VIX.csv IVHIST.csv; do if [ -f "data/$f" ]; then cp "data/$f" live/; fi; done
+          for f in ES.csv NQ.csv GC.csv VIX.csv IVHIST.csv; do if [ -f "data/$f" ]; then cp "data/$f" live/; fi; done
           cd live
           git init -q -b live
           git config user.name  "shanaih-feed"
           git config user.email "shanaih-feed@users.noreply.github.com"
-          git add pos_*.json.gz $(ls ES.csv NQ.csv VIX.csv IVHIST.csv 2>/dev/null)
+          git add pos_*.json.gz $(ls ES.csv NQ.csv GC.csv VIX.csv IVHIST.csv 2>/dev/null)
           git commit -qm "CBOE chain $(date -u +%Y-%m-%dT%H:%MZ)"
           for i in 1 2 3; do
             git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live && exit 0

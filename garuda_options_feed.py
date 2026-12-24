@@ -56,7 +56,21 @@ CONFIG = {
     # root: futures quote, index quote (spot), [(chain symbol, scale)] scale None = index / etf price
     "ES": {"fut": "ES=F", "index": "^GSPC", "chains": [("SPY", None), ("^SPX", 1.0)]},
     "NQ": {"fut": "NQ=F", "index": "^NDX", "chains": [("QQQ", None), ("^NDX", 1.0)]},
+    # gold (GC / MGC): GLD options only, put straight onto the futures price, so "index" is the futures contract itself
+    # and the gap is 0. The contract is filled in by gold_contract() at every refresh.
+    "GC": {"fut": "GC=F", "index": "GC=F", "chains": [("GLD", None)]},
 }
+
+
+def gold_contract(day=None):
+    """Yahoo symbol of the gold contract that is actually traded (Feb, Apr, Jun, Aug, Dec). GC=F can still follow the
+    expiring month, which sits several points away from the chart. Volume moves on about 4 days before the month starts."""
+    day = day or now_et().date()
+    for y in (day.year, day.year + 1):
+        for month, code in ((2, "G"), (4, "J"), (6, "M"), (8, "Q"), (12, "Z")):
+            if day < dt.date(y, month, 1) - dt.timedelta(days=4):
+                return "GC%s%02d.CMX" % (code, y % 100)
+    return "GC=F"
 
 
 def log(msg):
@@ -743,8 +757,8 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
         regime = "+Gamma" if tot_gex > 5.0 else ("-Gamma" if tot_gex < -5.0 else "Flip / Neutral")
         by_size = sorted(res.get("profile", []), key=lambda r: abs(r[1]), reverse=True)
         top_bars = by_size[:12]
-        if root == "ES" and fut:
-            # ES strikes are 5 points apart, so its 12 biggest usually sit on one side of price only:
+        if root in ("ES", "GC") and fut:
+            # ES strikes are 5 points apart (gold about 11), so the 12 biggest usually sit on one side of price only:
             # keep the 10 biggest on each side as well, so the trail always shows levels above AND below price
             above = [r for r in by_size if float(r[0]) >= float(fut)][:10]
             below = [r for r in by_size if float(r[0]) < float(fut)][:10]
@@ -989,7 +1003,7 @@ def merge_nasdaq_chain(root, sym, exp_s, scale, chain):
 # index chain (NDX / SPX) PLUS the ETF chain (QQQ / SPY, converted to index points), from CBOE's free delayed quotes
 # (15 min delay, full open interest). IV, straddle and 16-delta levels still come from the nearest expiry as before.
 # If CBOE cannot be reached the old single-expiry levels are kept.
-POS_CHAINS = {"NQ": [("_NDX", True), ("QQQ", False)], "ES": [("_SPX", True), ("SPY", False)]}
+POS_CHAINS = {"NQ": [("_NDX", True), ("QQQ", False)], "ES": [("_SPX", True), ("SPY", False)], "GC": [("GLD", False)]}
 POS_STEP = {"NQ": 50.0, "ES": 5.0}       # index strike grid the ETF strikes are bucketed onto (50pt eliminates NQ 25pt toothpicks)
 
 
@@ -1049,6 +1063,8 @@ def cboe_positioning(root, spot, args):
                 log("%s: CBOE %s returned no chain" % (root, sym))
                 continue
             scale = 1.0 if is_index else spot / px       # index points per underlying point
+            if root == "GC":                             # gold: the ratio measured from same-minute prices
+                scale = load_state(root, Path(args.out)).get("ratio_" + sym) or scale
             by_exp = {}
             for r in rows:
                 occ = r.get("option")
@@ -1379,6 +1395,8 @@ def apply_positioning(root, res, pos, spot, basis, top=2, folder=None, fut=None,
     front_opts = [o for o in book_opts if o["dte"] == front_dte]
 
     step = POS_STEP.get(root, 5.0)
+    if root == "GC":
+        step = 100.0 / opts[0]["mult"]       # one GLD dollar in gold points: every row is a real GLD strike
 
     def _agg_buckets(subset):
         bks = {}
@@ -1599,6 +1617,8 @@ def fetch_yahoo(root, args):
     except ImportError:
         raise SystemExit("yfinance is not installed. Run:  pip install yfinance tzdata")
     cfg = CONFIG[root]
+    if root == "GC":
+        cfg["fut"] = cfg["index"] = gold_contract()
     folder = Path(args.out)
     reset_old_bar_scale(root, folder)
     idx, spot, fut, raw_basis, session_basis, basis_refreshed = market_refs(root, yf, folder, args)
@@ -2040,7 +2060,7 @@ def start_archive_sync(here, days):
 
 def main():
     ap = argparse.ArgumentParser(description="Real options data feed for GarudaOptionsIV ")
-    ap.add_argument("--roots", nargs="+", default=["ES", "NQ"], choices=sorted(CONFIG))
+    ap.add_argument("--roots", nargs="+", default=["ES", "NQ", "GC"], choices=sorted(CONFIG))
     ap.add_argument("--out", default=str(Path.home() / "Documents" / "NinjaTrader 8" / "GarudaOptions"))
     ap.add_argument("--loop", type=int, default=120, help="seconds between refreshes (default 120)")
     ap.add_argument("--once", action="store_true", help="run once and exit")
@@ -2123,7 +2143,7 @@ def main():
                         data = fetch_yahoo(root, args)
                     except Exception as ex_yf:
                         log("%s: Yahoo primary feed failed (%s) - trying LSE" % (root, ex_yf))
-                        if getattr(args, "lse_key", None):
+                        if getattr(args, "lse_key", None) and root != "GC":      # LSE fallback knows SPY / QQQ only
                             try:
                                 data = fetch_lse(root, args)
                             except Exception as ex_lse:
