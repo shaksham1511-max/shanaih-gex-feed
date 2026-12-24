@@ -38,6 +38,14 @@ try:
 except Exception:  # pragma: no cover - Windows without tzdata
     ET = None
 
+# GitHub has several server addresses and one can be unreachable from this PC: fast_connect (in the sync script next to
+# this one) tries them together instead of waiting out the full timeout on the dead one at every download.
+if os.name == "nt":
+    try:
+        import shanaih_cloud_sync  # noqa: F401  (importing it switches fast_connect on)
+    except Exception:
+        pass
+
 RTH_OPEN = 9 * 60 + 30
 RTH_CLOSE = 16 * 60
 DAY_MIN = 390.0
@@ -733,7 +741,14 @@ def record_gex_history(folder, root, res, fut, spot, now_utc_str, data_ts_str, c
 
         tot_gex = float(res.get("total_gex_m", 0.0))
         regime = "+Gamma" if tot_gex > 5.0 else ("-Gamma" if tot_gex < -5.0 else "Flip / Neutral")
-        top_bars = sorted(res.get("profile", []), key=lambda r: abs(r[1]), reverse=True)[:12]
+        by_size = sorted(res.get("profile", []), key=lambda r: abs(r[1]), reverse=True)
+        top_bars = by_size[:12]
+        if root == "ES" and fut:
+            # ES strikes are 5 points apart, so its 12 biggest usually sit on one side of price only:
+            # keep the 10 biggest on each side as well, so the trail always shows levels above AND below price
+            above = [r for r in by_size if float(r[0]) >= float(fut)][:10]
+            below = [r for r in by_size if float(r[0]) < float(fut)][:10]
+            top_bars += [r for r in sorted(above + below, key=lambda r: abs(r[1]), reverse=True) if r not in top_bars]
         bars_compact = [[round(float(r[0]), 2), round(float(r[1]), 2), int(r[3]), int(r[4]), int(r[5]), int(r[6])] for r in top_bars]
 
         # 2. Append compact 2-min intraday flow + top GEX bar snapshot JSONL
@@ -2063,6 +2078,10 @@ def main():
     except OSError:
         my_mtime = None
     last_arch_sync = 0.0
+    if not args.once and not args.demo and not args.export_pos:
+        # first thing after a start: fill the hours this PC was off, before the slower option downloads begin
+        start_archive_sync(me.parent, 30)
+        last_arch_sync = time.time()
     while True:
         # this script was updated on disk: restart into the new version (no need to close and reopen the window)
         try:
